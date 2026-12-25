@@ -71,3 +71,7 @@ def test_model_training_with_fixture_data(tmp_path):
     assert result["train"] == 12 and result["validation"] == 4 and result["test"] == 4
     assert (run / "metrics" / "ranking_metrics.json").exists()
     assert (run / "processed_results" / "fitted_model.joblib").exists()
+    import csv
+    with (run / "processed_results" / "ranked_test_warnings.csv").open() as stream:
+        first = next(csv.DictReader(stream))
+    assert "pre_calibration_increasing_factors" in first
