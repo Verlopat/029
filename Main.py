@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,8 +35,11 @@ FEATURES = (
     "upgrade_heuristic", "test_presence_heuristic", "source_length",
     "duplicate_count", "compiler_checked_arithmetic_heuristic",
 )
-LABELS = {"actionable": 1, "non_actionable": 0, "unknown": None}
-RANDOM_SEED = 29
+from triage.semantic import NAMES as SEMANTIC_FEATURES
+FEATURES += SEMANTIC_FEATURES
+LABELS = {"actionable": 1, "non_actionable": 0, "unknown": None, "uncertain": None}
+RANDOM_SEED = 20261002
+COMPILER_LOCKS = defaultdict(Lock)
 
 
 def json_write(path: Path, data: Any) -> None:
@@ -104,12 +109,12 @@ def _snippet(item: dict[str, Any], source_root: Path) -> str:
         root = source_root.resolve(strict=True)
         if not candidate.is_relative_to(root):
             return ""  # never read files outside the declared source root
-        code = candidate.read_text(encoding="utf-8")
+        code = candidate.read_bytes()
         start = int(mapping.get("start", 0))
         length = int(mapping.get("length", 0))
         if start < 0 or length < 0:
             return ""
-        return code[max(0, start - 300): min(len(code), start + length + 300)]
+        return code[max(0, start - 300): min(len(code), start + length + 300)].decode("utf-8", errors="replace")
     except (OSError, ValueError, UnicodeError):
         return ""
 
@@ -159,6 +164,7 @@ def normalise_findings(data: dict[str, Any], project: dict[str, Any]) -> list[di
             "duplicate_count": 1,
             "compiler_checked_arithmetic_heuristic": checked,
         }
+        features.update(dict.fromkeys(SEMANTIC_FEATURES, None))
         rows.append({
             "warning_id": key, "project_id": project["project_id"],
             "repo_url": project.get("repo_url", ""), "commit_sha": project["commit_sha"],
@@ -167,6 +173,7 @@ def normalise_findings(data: dict[str, Any], project: dict[str, Any]) -> list[di
             "confidence": warning.get("confidence", ""), "element": element_name,
             "source_file": source, "source_start": start, "source_length_bytes": length,
             "description": warning.get("description", ""), "features": features,
+            "source_lines": mapping.get("lines", []), "warning_locations": [{"file": (e.get("source_mapping") or {}).get("filename_relative", ""), "lines": (e.get("source_mapping") or {}).get("lines", []), "type": e.get("type", "")} for e in elements if isinstance(e, dict)], "lineage": project.get("lineage", project["project_id"]),
             "label": None, "label_provenance": None,
         })
     groups: dict[str, dict[str, Any]] = {}
@@ -195,16 +202,25 @@ def collect_project(project: dict[str, Any], run: Path, timeout: int) -> tuple[l
             claimed_commit = str(project["commit_sha"])
             if not current_commit.startswith(claimed_commit) or len(claimed_commit) < 7:
                 raise RuntimeError(f"Source commit mismatch: manifest={claimed_commit}, checkout={current_commit}")
+            env = dict(os.environ)
+            if project.get("compiler_select"):
+                env["SOLC_VERSION"] = project["solc_version"]
+                with COMPILER_LOCKS[project["solc_version"]]:
+                    available = subprocess.check_output(["solc-select", "versions"], text=True)
+                    if not re.search(r"(?m)^"+re.escape(project["solc_version"])+r"(?:\s|$)", available):
+                        subprocess.run(["solc-select", "install", project["solc_version"]], check=True, timeout=timeout)
             solc_check = subprocess.run(["solc", "--version"], cwd=root, capture_output=True,
-                text=True, timeout=15, check=True)
+                text=True, timeout=15, check=True, env=env)
             if not re.search(r"\b" + re.escape(str(project["solc_version"])) + r"\b", solc_check.stdout):
                 raise RuntimeError("Installed solc version differs from the declared solc_version")
             target = str(project.get("target") or ".")
             command = ["slither", target, "--json", "-"]
-            proc = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout, check=False)
+            proc = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout, check=False, env=env)
             (run / "logs" / f"{project_id}.stderr.log").write_text(proc.stderr, encoding="utf-8")
             raw = proc.stdout
             status["mode"] = "live_slither"
+            import importlib.metadata as md
+            project = dict(project, slither_version=md.version("slither-analyzer"))
             status["returncode"] = proc.returncode
             if not raw.strip():
                 raise RuntimeError(f"Slither produced no JSON (exit code {proc.returncode})")
@@ -213,6 +229,19 @@ def collect_project(project: dict[str, Any], run: Path, timeout: int) -> tuple[l
             raise RuntimeError("Slither reported success=false; see recorded JSON and error logs")
         json_write(run / "raw_results" / f"{project_id}.json", data)
         rows = normalise_findings(data, project)
+        if status["mode"] == "live_slither":
+            from triage.semantic import attach
+            try:
+                env = dict(env, PYTHONPATH=str(Path(__file__).resolve().parent))
+                semantic = subprocess.run([sys.executable, "-m", "triage.semantic_cli", target], cwd=root, env=env, capture_output=True, text=True, timeout=timeout, check=True)
+                facts = json.loads(semantic.stdout)
+                json_write(run / "raw_results" / f"{project_id}.semantic.json", facts)
+                attach(rows, facts, root)
+                status["semantic_status"] = "analysed"
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                status["semantic_status"] = str(exc)[:500]
+        from triage.corpus import positive_matches
+        positive_matches(rows, project)
         status.update(status="analysed", warnings=len(rows))
         return rows, status
     except (OSError, json.JSONDecodeError, RuntimeError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -223,9 +252,10 @@ def collect_project(project: dict[str, Any], run: Path, timeout: int) -> tuple[l
 
 
 def attach_labels(rows: list[dict[str, Any]], path: Path | None) -> dict[str, int]:
-    summary = {"actionable": 0, "non_actionable": 0, "unknown": 0, "unlabeled": 0}
+    summary = {"actionable": 0, "non_actionable": 0, "unknown": 0, "uncertain": 0, "unlabeled": 0}
     if path is None:
-        summary["unlabeled"] = len(rows)
+        summary["actionable"] = sum(r["label"] == 1 for r in rows)
+        summary["unlabeled"] = sum(r["label"] is None for r in rows)
         return summary
     records = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(records, list):
@@ -246,6 +276,8 @@ def attach_labels(rows: list[dict[str, Any]], path: Path | None) -> dict[str, in
         else:
             row["label"] = LABELS[record["label"]]
             row["label_provenance"] = record["provenance"]
+            row["label_confidence"] = record.get("label_confidence", "unspecified")
+            row["label_source"] = record.get("label_source", "manual")
             summary[record["label"]] += 1
     unknown_ids = set(by_id) - {r["warning_id"] for r in rows}
     if unknown_ids:
@@ -256,14 +288,14 @@ def attach_labels(rows: list[dict[str, Any]], path: Path | None) -> dict[str, in
 def grouped_split(rows: list[dict[str, Any]]) -> tuple[list[int], list[int], list[int]]:
     """Deterministic 60/20/20 project-disjoint split; never row-randomize."""
     rng = np.random.default_rng(RANDOM_SEED)
-    groups = sorted({str(r["project_id"]) for r in rows})
+    groups = sorted({str(r.get("lineage", r["project_id"])) for r in rows})
     if len(groups) < 5:
         raise ValueError("At least five independently labelled projects are needed for a 60/20/20 project split")
     rng.shuffle(groups)
     n_train = max(1, int(0.6 * len(groups)))
     n_dev = max(1, int(0.2 * len(groups)))
     train, dev, test = map(set, (groups[:n_train], groups[n_train:n_train+n_dev], groups[n_train+n_dev:]))
-    return tuple([i for i, row in enumerate(rows) if row["project_id"] in g] for g in (train, dev, test))
+    return tuple([i for i, row in enumerate(rows) if row.get("lineage", row["project_id"]) in g] for g in (train, dev, test))
 
 
 def audit_effort(y: np.ndarray, scores: np.ndarray, target: float) -> float | None:
@@ -291,8 +323,8 @@ def rank_baselines(rows: list[dict[str, Any]]) -> dict[str, np.ndarray]:
 
 def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     labeled = [r for r in rows if r["label"] is not None]
-    if not labeled:
-        return {"status": "not_run", "reason": "No evidence-backed binary labels supplied"}
+    if not labeled or len({r["label"] for r in labeled}) < 2:
+        return {"status": "not_run", "reason": "Both positive and negative evidence-backed labels are required"}
     tr, dv, te = grouped_split(labeled)
     import pandas as pd
     from sklearn.compose import ColumnTransformer
@@ -308,9 +340,9 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     y = np.array([int(r["label"]) for r in labeled], dtype=int)
     if any(len({int(y[i]) for i in subset}) < 2 for subset in (tr, dv, te)):
         raise ValueError("Train, validation and test must each contain both classes; add label-diverse projects")
-    numeric = list(FEATURES)
+    numeric = [n for n in FEATURES if X.iloc[tr][n].notna().any()]
     preprocess = ColumnTransformer([
-        ("numeric", Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]), numeric),
+        ("numeric", Pipeline([("impute", SimpleImputer(strategy="median", add_indicator=True)), ("scale", StandardScaler())]), numeric),
         ("detector", OneHotEncoder(handle_unknown="ignore"), ["detector_id"]),
     ])
     model = Pipeline([("preprocess", preprocess), ("clf", LogisticRegression(class_weight="balanced", max_iter=1500, random_state=RANDOM_SEED))])
@@ -321,7 +353,12 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     platt = LogisticRegression(random_state=RANDOM_SEED)
     platt.fit(val_margin, y[dv])
     test_margin = model.decision_function(X.iloc[te]).reshape(-1, 1)
+    if platt.coef_[0,0] <= 0:
+        raise ValueError("Validation calibration reverses or flattens ordering; no reliable ranker")
     pred = platt.predict_proba(test_margin)[:, 1]
+    val_prob = platt.predict_proba(val_margin)[:, 1]
+    thresholds = np.quantile(val_prob, [.25,.60,.90]).tolist()
+    json_write(run / "configuration" / "priority_thresholds.json", {"low_medium":thresholds[0],"medium_high":thresholds[1],"high_critical":thresholds[2],"policy":"validation quantiles, workload bands not exploit risk guarantees"})
     test_rows = [labeled[i] for i in te]
     baselines = rank_baselines(test_rows)
     scores = {"explain_triage": pred, **baselines}
@@ -349,14 +386,14 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
         risk_up = sorted(positive, key=lambda j: -contributions[j])[:3]
         risk_down = sorted(negative, key=lambda j: contributions[j])[:3]
         report.append({"warning_id": test_rows[i]["warning_id"], "project_id": test_rows[i]["project_id"],
-            "score": round(float(pred[i]), 8), "label": int(y[te[i]]),
+            "score": round(float(pred[i]), 8), "tier": ["Low","Medium","High","Critical"][int(np.searchsorted(thresholds,pred[i],side="right"))], "label": int(y[te[i]]),
             "baseline_severity": float(baselines["severity"][i]),
             "pre_calibration_increasing_factors": [f"{feature_names[j]}: {contributions[j]:+.5f}" for j in risk_up],
             "pre_calibration_reducing_factors": [f"{feature_names[j]}: {contributions[j]:+.5f}" for j in risk_down]})
     csv_write(run / "processed_results" / "ranked_test_warnings.csv", report)
     # A model is not persisted without its corpus/environment metadata and fitted version.
     import joblib
-    joblib.dump({"model": model, "platt_calibrator": platt, "feature_names": numeric, "seed": RANDOM_SEED}, run / "processed_results" / "fitted_model.joblib")
+    joblib.dump({"model": model, "platt_calibrator": platt, "feature_names": numeric, "seed": RANDOM_SEED, "thresholds": thresholds}, run / "processed_results" / "fitted_model.joblib")
     json_write(run / "configuration" / "split.json", {"train_projects": sorted({labeled[i]["project_id"] for i in tr}),
         "validation_projects": sorted({labeled[i]["project_id"] for i in dv}),
         "test_projects": sorted({labeled[i]["project_id"] for i in te})})
@@ -369,25 +406,54 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=Path("config/projects.json"))
     parser.add_argument("--labels", type=Path, help="JSON list of manually evidence-validated warning labels")
     parser.add_argument("--output", type=Path, default=Path("output"))
+    parser.add_argument("--smartbugs", type=int, metavar="LIMIT", help="Acquire pinned positive-only benchmark and analyse up to LIMIT contracts")
+    parser.add_argument("--benchmark-repeats", type=int, default=0, help="Repeat real warm-cache three-project timing trials for each worker count")
+    parser.add_argument("--review", type=Path, help="Independent explanation review CSV")
+    parser.add_argument("--catalog", type=Path, help="Audit a real annotation catalog without compiler execution")
+    parser.add_argument("--workers", type=int, default=1, choices=(1,2,4), help="Parallel projects; use only for independent builds")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args(argv)
     run = next_run_dir(args.output)
     started = time.monotonic()
     status: dict[str, Any] = {"status": "failed", "started_utc": datetime.now(timezone.utc).isoformat(), "run_dir": str(run)}
-    json_write(run / "environment.json", {"python": sys.version, "platform": platform.platform(), "numpy": np.__version__, "seed": RANDOM_SEED})
+    import importlib.metadata as md
+    versions = {}
+    for pkg in ("numpy", "pandas", "scikit-learn", "scipy", "matplotlib", "slither-analyzer", "crytic-compile", "solc-select", "pyarrow", "joblib"):
+        try: versions[pkg] = md.version(pkg)
+        except md.PackageNotFoundError: versions[pkg] = None
+    git = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    json_write(run / "environment.json", {"python": sys.version, "platform": platform.platform(), "cpu_count": os.cpu_count(), "git_revision": git.stdout.strip() or None, "versions": versions, "seed": RANDOM_SEED})
     try:
-        projects = load_manifest(args.manifest)
+        from triage.corpus import acquire, audit_annotations
+        if args.catalog:
+            from triage.reporting import catalog_report
+            status["catalog"] = audit_annotations(args.catalog)
+            catalog_report(status["catalog"], run)
+            status["status"] = "catalog_audited"
+            return 0
+        if args.smartbugs is not None and args.smartbugs < 1:
+            raise ValueError("--smartbugs must be positive")
+        default_pilot = args.manifest == Path("config/projects.json") and json.loads(args.manifest.read_text()) == []
+        projects = acquire(Path(".cache/smartbugs-curated"), args.smartbugs or 50) if args.smartbugs or default_pilot else load_manifest(args.manifest)
+        if args.smartbugs or default_pilot:
+            from triage.reporting import catalog_report
+            status["catalog"] = audit_annotations(Path(".cache/smartbugs-curated/vulnerabilities.json"))
+            catalog_report(status["catalog"], run)
         json_write(run / "configuration" / "projects.json", projects)
         if args.timeout <= 0:
             raise ValueError("--timeout must be positive")
         all_rows: list[dict[str, Any]] = []
         statuses: list[dict[str, Any]] = []
-        for project in projects:
-            rows, outcome = collect_project(project, run, args.timeout)
-            all_rows.extend(rows)
-            statuses.append(outcome)
+        if args.workers > 1 and not all(p.get("compiler_select") or p.get("slither_json") for p in projects):
+            raise ValueError("Parallelism is limited to independent standalone benchmark targets or recorded JSON")
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for rows, outcome in pool.map(lambda p: collect_project(p, run, args.timeout), projects):
+                all_rows.extend(rows)
+                statuses.append(outcome)
+                json_write(run / "processed_results" / "project_status.json", statuses)
         json_write(run / "processed_results" / "project_status.json", statuses)
         status["projects"] = len(projects)
+        status["workers"] = args.workers
         status["successful_projects"] = sum(s["status"] == "analysed" for s in statuses)
         status["warnings"] = len(all_rows)
         if status["successful_projects"] == 0:
@@ -396,15 +462,26 @@ def main(argv: list[str] | None = None) -> int:
         csv_write(run / "processed_results" / "warnings.csv", [
             {**{k: v for k, v in row.items() if k != "features"}, **row["features"]} for row in all_rows])
         json_write(run / "processed_results" / "warnings.json", all_rows)
-        status["evaluation"] = evaluate(all_rows, run)
-        status["status"] = "complete"
+        import pandas as pd
+        pd.DataFrame([{**{k:v for k,v in r.items() if k not in ("features","label_provenance","warning_locations","source_lines")}, **r["features"], "label_provenance":json.dumps(r["label_provenance"])} for r in all_rows]).to_parquet(run / "processed_results" / "warnings.parquet", index=False)
+        status["evaluation"] = evaluate([r for r in all_rows if r.get("label_confidence") == "high"], run)
+        from triage.experiments import run_experiments
+        status["experiments"] = run_experiments(all_rows, run, statuses)
+        from triage.review import prepare_review, score_review
+        prepare_review(all_rows, run)
+        if args.review: status["experiments"]["E4"] = score_review(args.review, run)
+        if args.benchmark_repeats:
+            from triage.benchmark import benchmark
+            status["experiments"]["E6_repeated"] = benchmark(projects, run, args.timeout, args.benchmark_repeats)
+        status["status"] = "complete" if status["evaluation"]["status"] == "evaluated" else "analysed_without_supervised_evaluation"
         return 0
-    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+    except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
         status["error"] = f"{type(exc).__name__}: {str(exc)[:1500]}"
         print(status["error"], file=sys.stderr)
         return 1
     finally:
         status["duration_seconds"] = round(time.monotonic() - started, 6)
+        (run / "execution_report.txt").write_text(json.dumps(status, indent=2, default=str) + "\n")
         json_write(run / "experiment_summary.json", status)
         print(f"Run artifacts: {run}")
 

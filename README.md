@@ -1,54 +1,50 @@
 # EXPLAIN-TRIAGE
 
-A reproducible, warning-level ranking foundation for Solidity static-analysis results. This project **does not claim to detect vulnerabilities or prove exploitability**. It preserves all analyzer findings and only assigns research scores when evidence-backed actionability labels are available.
+Warning-level contextual triage for Solidity static-analysis results. The system estimates empirical actionability from evidence-backed labels; it neither proves exploitability nor suppresses low-ranked warnings.
 
-## Requirements
-
-Python 3.12+ with `numpy`, `scikit-learn`, and `joblib`; `pytest` for tests. For live analysis, install a compatible Solidity compiler, `crytic-compile`, and `slither-analyzer` in a controlled environment. Pin source commits and compiler/analyzer versions independently.
+## Quick start (Ubuntu, Python 3.12)
 
 ```bash
 python3 --version
 pip3 --version
 git --version
-docker --version
-python3 -m pip install -r requirements.txt
-python3 -m pip install pytest
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements-analysis.txt
 python3 Main.py
 ```
 
-The first run intentionally exits with an explanation until real projects are configured in `config/projects.json`; it still creates `output/test1/experiment_summary.json`. This prevents a fabricated benchmark from being mistaken for a real experiment.
+The default empty `config/projects.json` selects a deterministic 50-contract, category-interleaved pilot from SmartBugs Curated pinned at `230e649123477eff332742a59a1c7cc6dc286cab`. On first execution the corpus is cloned and required Solidity compiler binaries are installed via solc-select. `--smartbugs 143` selects the entire catalog; `--catalog /path/to/vulnerabilities.json` audits the catalog without compiling. Cached sources are checked against the exact revision and tracked-file cleanliness. Only use trusted source/build inputs. The corpus repository has an Apache-2.0 license; individual original source terms must be checked before redistribution.
 
-## Configure a genuine input
+The SmartBugs records are positive vulnerability annotations, **not an exhaustive disposition of analyzer warnings**. Exact category/line matches are candidate positive labels; unmatched findings remain unknown. Compiler compatibility failures remain visible. No real negative warning-level labels are supplied by the catalog, so supervised experiments explicitly remain blocked until both classes have validated evidence. The pilot is not SC-TriageBench, and contracts from one upstream lineage must not cross partitions.
 
-Edit `config/projects.json` with one or more objects:
+## Custom corpus
 
-```json
-[
-  {
-    "project_id": "audited_project_01",
-    "repo_url": "https://github.com/OWNER/REPOSITORY",
-    "commit_sha": "PINNED_SOURCE_COMMIT",
-    "solc_version": "0.8.25",
-    "source_path": "/absolute/path/to/checked-out/project",
-    "slither_json": "/absolute/path/to/real/slither-output.json"
-  }
-]
-```
+Set `config/projects.json` to an array of records with `project_id`, `commit_sha`, `solc_version`, `source_path`, optional `target`, `repo_url`, `lineage`, and `license`. For recorded output set `slither_json` to a saved Slither JSON rather than running Slither. Use a unique `lineage` for each independent repository family and the same lineage for all revisions/clones of that family. The runner checks live source revision and compiler version, captures diagnostics, and applies a timeout. It extracts function-level SlithIR/CFG reachability, internal calls, state writes, external calls, value flows and taint indicators when available. Lexical indicators remain separately named `_heuristic`; a modifier name is not proof of access restriction. Missing semantic facts stay missing, not false. Recorded output alone does not provide semantic facts.
 
-The recorded Slither JSON must be from the declared revision and compiler. To run Slither live, remove `slither_json` and set `target` to the actual Slither build target. The runner uses the `slither` binary in `PATH`, runs inside the source root, verifies that `git rev-parse HEAD` matches the claimed commit and the installed `solc --version` matches `solc_version`, records standard error, and enforces a timeout. It does **not** silently clone untrusted repositories or install unpinned compiler toolchains. Failed projects and analysis exceptions are recorded, not silently excluded.
+Run once to generate warning IDs and an annotation template. Supply `--labels labels.json` where each record contains `warning_id`, `label` (`actionable`, `non_actionable`, `unknown`, `uncertain`), `label_confidence` (`high`, `medium`, `low`), `label_source` and `provenance`. Do not infer negative labels from benchmark silence; independent review and patch/audit evidence are required. High confidence labels are used for the primary analysis. At least five independent lineages and both classes in all three partitions are required. Optional `--review independent.csv` accepts two distinct reviewers' completed explanation ratings (use the exported template).
 
-To supply labels, create a JSON array whose objects contain an exact normalized `warning_id`, `label` (`actionable`, `non_actionable` or `unknown`), and a nonempty `provenance` field referencing the underlying evidence. Run `python3 Main.py --labels /path/to/labels.json`. First run without labels to inspect generated warning IDs. A binary training run requires at least five independently labelled projects and both classes in all project-disjoint splits.
+## Outputs and evaluation
 
-## What the outputs mean
+Every `python3 Main.py` invocation creates a new `output/testN/` with raw JSON, semantic facts, normalized CSV/JSON/Parquet, project disposition, environment, timings, configuration, tables, figures and experiment status. E1 compares the logistic ranker against fixed severity, category, rule, random and nonlinear scores with project metrics and paired bootstrap/permutation/Holm statistics. E2 measures available group ablations; E3 reports compiler subgroups and held-detector tests; E7 reports label policies. E4 requires actual independent reviewer evidence; E5 optional cross-tool comparison is not executed; E6 records live single-pass timings but is not a full repeated scaling suite. E2/E3/E7 are explicitly partial where conditions remain absent. The catalog figures describe upstream annotations rather than predictive performance. Model serialization is a trusted-local artifact only; never deserialize an untrusted joblib file.
 
-`output/testN/` is created atomically for each invocation, never overwriting a previous run. Raw Slither JSON is stored under `raw_results/`; normalized warnings under `processed_results/`; per-project failures and run metadata are preserved. When labels permit, the script trains a class-weighted logistic regression model, calibrates on held-out validation projects, compares severity, detector-priority and heuristic baselines on project-disjoint test projects, and reports average precision, NDCG, Brier score and inspection effort at 80%, 90% and 95% recall. Each ranked held-out warning also lists its strongest signed logistic-model contributions to the **pre-calibration margin**; these are neither causal explanations nor formal safety proofs. A persisted `joblib` model is for trusted local execution only; never deserialize untrusted model artifacts.
+## Project structure
 
-**Important scientific limits:** Lexical source-window indicators have names ending `_heuristic`; they are not SlithIR proof of reachability, data flow, access restriction, or mitigation. Source-window extraction is limited to declared project root. Compiler checked-arithmetic indicator is only a version heuristic; it does not prove a specific arithmetic statement is checked. Calibration data must represent the intended deployment distribution. This initial executable is a working core, not the complete SC-TriageBench corpus, full semantic extractor, cross-tool evaluation, ablation suite, explanation-faithfulness study, or a validated publication result.
+- `Main.py`: orchestration, normalization, label ingestion, training and explanations.
+- `triage/corpus.py`: pinned acquisition, metadata audit and conservative matching.
+- `triage/semantic.py`: IR/CFG feature extraction.
+- `triage/experiments.py`: ranking metrics, comparisons, uncertainty and ablations.
+- `triage/review.py`: review templates and analysis.
+- `triage/reporting.py`: catalog charts and tables.
+- `tests/`: regression tests with explicitly synthetic fixtures.
 
-## Tests
+## Tests and troubleshooting
 
 ```bash
+python3 -m pip install pytest
 python3 -m pytest -q
 ```
 
-Keep raw observations, provenance and withheld unknown labels. Never interpret a low priority score as proof that a warning is safe.
+Check `output/testN/experiment_summary.json` and `processed_results/project_status.json` for attrition and blocked conditions. Legacy compilers and third-party build systems may fail; do not silently substitute compiler versions. Use the organization's trusted CA bundle for corporate network proxies rather than disabling TLS. For a fully labelled experiment, record source/tool versions, exact labels and reviewer evidence, lineage assignments, split and all raw artifacts. Current pilot does not establish ranking superiority, calibration quality, cross-tool validity, or Q1 readiness.
+
+Use `--workers 4` for independent benchmark targets. To run repeated warm-cache tests, use `python3 Main.py --smartbugs 3 --benchmark-repeats 10`; this measures 30 actual three-contract jobs across 1, 2 and 4 workers. Parent-process resource measures are not whole-system measures; operating-system file cache is uncontrolled.
