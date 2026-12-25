@@ -49,3 +49,25 @@ def test_effort():
 def test_run_dirs_do_not_overwrite(tmp_path):
     assert next_run_dir(tmp_path).name == "test1"
     assert next_run_dir(tmp_path).name == "test2"
+
+
+def test_model_training_with_fixture_data(tmp_path):
+    """Exercise all train/calibration/evaluation stages; fixture is NOT evidence."""
+    from Main import evaluate
+    rows = []
+    for i in range(10):
+        proj = {"project_id": f"p{i}", "commit_sha": f"fixture{i}", "solc_version": "0.8.25"}
+        payload = {"results": {"detectors": [
+            {"check": "reentrancy-eth", "impact": "High", "confidence": "High", "elements": [{"name": "f", "source_mapping": {"filename_relative": "A.sol", "start": 1, "length": 1}}]},
+            {"check": "naming-convention", "impact": "Low", "confidence": "High", "elements": [{"name": "g", "source_mapping": {"filename_relative": "A.sol", "start": 2, "length": 1}}]},
+        ]}}
+        for row in normalise_findings(payload, proj):
+            row["label"] = int(row["detector_id"] == "reentrancy-eth")
+            row["label_provenance"] = "synthetic regression fixture; not audit evidence"
+            rows.append(row)
+    run = next_run_dir(tmp_path)
+    result = evaluate(rows, run)
+    assert result["status"] == "evaluated"
+    assert result["train"] == 12 and result["validation"] == 4 and result["test"] == 4
+    assert (run / "metrics" / "ranking_metrics.json").exists()
+    assert (run / "processed_results" / "fitted_model.joblib").exists()
