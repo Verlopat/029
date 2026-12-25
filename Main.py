@@ -80,6 +80,8 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
             raise ValueError("Manifest entries must be objects")
         if not all(item.get(k) for k in ("project_id", "commit_sha", "solc_version")):
             raise ValueError("Every project requires project_id, commit_sha and solc_version")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", str(item["project_id"])) or ".." in item["project_id"]:
+            raise ValueError("project_id must be a safe identifier (letters, digits, dot, underscore or dash)")
         if item["project_id"] in seen:
             raise ValueError("Duplicate project_id in manifest")
         seen.add(item["project_id"])
@@ -132,7 +134,7 @@ def normalise_findings(data: dict[str, Any], project: dict[str, Any]) -> list[di
         source = str(mapping.get("filename_relative") or mapping.get("filename_absolute") or "")
         start = mapping.get("start")
         length = mapping.get("length")
-        root_key = [project["project_id"], project["commit_sha"], type_name, source, start, length, element_name]
+        root_key = [project["project_id"], project["commit_sha"], type_name, source, start, length, element_name, str(warning.get("description", ""))]
         key = hashlib.sha256(json.dumps(root_key, sort_keys=True).encode()).hexdigest()
         snippet = _snippet(primary, source_root)
         low = snippet.lower()
@@ -188,6 +190,15 @@ def collect_project(project: dict[str, Any], run: Path, timeout: int) -> tuple[l
             status["mode"] = "recorded_json"
         else:
             root = Path(project["source_path"]).resolve(strict=True)
+            current_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+            claimed_commit = str(project["commit_sha"])
+            if not current_commit.startswith(claimed_commit) or len(claimed_commit) < 7:
+                raise RuntimeError(f"Source commit mismatch: manifest={claimed_commit}, checkout={current_commit}")
+            solc_check = subprocess.run(["solc", "--version"], cwd=root, capture_output=True,
+                text=True, timeout=15, check=True)
+            if not re.search(r"\b" + re.escape(str(project["solc_version"])) + r"\b", solc_check.stdout):
+                raise RuntimeError("Installed solc version differs from the declared solc_version")
             target = str(project.get("target") or ".")
             command = ["slither", target, "--json", "-"]
             proc = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout, check=False)
@@ -204,7 +215,7 @@ def collect_project(project: dict[str, Any], run: Path, timeout: int) -> tuple[l
         rows = normalise_findings(data, project)
         status.update(status="analysed", warnings=len(rows))
         return rows, status
-    except (OSError, json.JSONDecodeError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, json.JSONDecodeError, RuntimeError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
         status["error"] = str(exc)
         return [], status
     finally:
@@ -324,9 +335,24 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
             metric["brier_score"] = float(brier_score_loss(y[te], score))
         measurements[name] = metric
     ordered = sorted(range(len(te)), key=lambda i: -pred[i])
-    report = [{"warning_id": test_rows[i]["warning_id"], "project_id": test_rows[i]["project_id"],
-               "score": round(float(pred[i]), 8), "label": int(y[te[i]]),
-               "baseline_severity": float(baselines["severity"][i])} for i in ordered]
+    # Signed contributions explain the uncalibrated logit, NOT causal exploitability.
+    feature_matrix = model.named_steps["preprocess"].transform(X.iloc[te])
+    feature_names = model.named_steps["preprocess"].get_feature_names_out()
+    coefficients = model.named_steps["clf"].coef_[0]
+    if hasattr(feature_matrix, "toarray"):
+        feature_matrix = feature_matrix.toarray()
+    report = []
+    for i in ordered:
+        contributions = np.asarray(feature_matrix[i]).ravel() * coefficients
+        positive = np.flatnonzero(contributions > 0)
+        negative = np.flatnonzero(contributions < 0)
+        risk_up = sorted(positive, key=lambda j: -contributions[j])[:3]
+        risk_down = sorted(negative, key=lambda j: contributions[j])[:3]
+        report.append({"warning_id": test_rows[i]["warning_id"], "project_id": test_rows[i]["project_id"],
+            "score": round(float(pred[i]), 8), "label": int(y[te[i]]),
+            "baseline_severity": float(baselines["severity"][i]),
+            "pre_calibration_increasing_factors": [f"{feature_names[j]}: {contributions[j]:+.5f}" for j in risk_up],
+            "pre_calibration_reducing_factors": [f"{feature_names[j]}: {contributions[j]:+.5f}" for j in risk_down]})
     csv_write(run / "processed_results" / "ranked_test_warnings.csv", report)
     # A model is not persisted without its corpus/environment metadata and fitted version.
     import joblib
