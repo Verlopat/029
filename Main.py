@@ -283,7 +283,7 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     if not labeled:
         return {"status": "not_run", "reason": "No evidence-backed binary labels supplied"}
     tr, dv, te = grouped_split(labeled)
-    from sklearn.calibration import CalibratedClassifierCV
+    import pandas as pd
     from sklearn.compose import ColumnTransformer
     from sklearn.ensemble import HistGradientBoostingClassifier
     from sklearn.impute import SimpleImputer
@@ -293,7 +293,7 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
     # Detector category is included as one-hot metadata; numeric context remains explicit.
-    X = [{**r["features"], "detector_id": r["detector_id"]} for r in labeled]
+    X = pd.DataFrame([{**r["features"], "detector_id": r["detector_id"]} for r in labeled])
     y = np.array([int(r["label"]) for r in labeled], dtype=int)
     if any(len({int(y[i]) for i in subset}) < 2 for subset in (tr, dv, te)):
         raise ValueError("Train, validation and test must each contain both classes; add label-diverse projects")
@@ -303,15 +303,14 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
         ("detector", OneHotEncoder(handle_unknown="ignore"), ["detector_id"]),
     ])
     model = Pipeline([("preprocess", preprocess), ("clf", LogisticRegression(class_weight="balanced", max_iter=1500, random_state=RANDOM_SEED))])
-    model.fit([X[i] for i in tr], y[tr])
-    # Validation-only sigmoid calibration on fixed, already-fit model (no test leakage).
-    try:
-        calibrator = CalibratedClassifierCV(estimator=model, method="sigmoid", cv="prefit")
-        calibrator.fit([X[i] for i in dv], y[dv])
-    except TypeError:
-        # Failure is explicit; incompatible scikit-learn versions must not silently bypass calibration.
-        raise RuntimeError("Installed scikit-learn does not support requested calibration API")
-    pred = calibrator.predict_proba([X[i] for i in te])[:, 1]
+    model.fit(X.iloc[tr], y[tr])
+    # Validation-only Platt sigmoid calibration fitted on the already-trained margin.
+    # This avoids cross-validation refitting the base model on validation projects.
+    val_margin = model.decision_function(X.iloc[dv]).reshape(-1, 1)
+    platt = LogisticRegression(random_state=RANDOM_SEED)
+    platt.fit(val_margin, y[dv])
+    test_margin = model.decision_function(X.iloc[te]).reshape(-1, 1)
+    pred = platt.predict_proba(test_margin)[:, 1]
     test_rows = [labeled[i] for i in te]
     baselines = rank_baselines(test_rows)
     scores = {"explain_triage": pred, **baselines}
@@ -331,7 +330,7 @@ def evaluate(rows: list[dict[str, Any]], run: Path) -> dict[str, Any]:
     csv_write(run / "processed_results" / "ranked_test_warnings.csv", report)
     # A model is not persisted without its corpus/environment metadata and fitted version.
     import joblib
-    joblib.dump({"calibrator": calibrator, "feature_names": numeric, "seed": RANDOM_SEED}, run / "processed_results" / "fitted_model.joblib")
+    joblib.dump({"model": model, "platt_calibrator": platt, "feature_names": numeric, "seed": RANDOM_SEED}, run / "processed_results" / "fitted_model.joblib")
     json_write(run / "configuration" / "split.json", {"train_projects": sorted({labeled[i]["project_id"] for i in tr}),
         "validation_projects": sorted({labeled[i]["project_id"] for i in dv}),
         "test_projects": sorted({labeled[i]["project_id"] for i in te})})
@@ -375,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         status["status"] = "complete"
         return 0
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
-        status["error"] = f"{type(exc).__name__}: {exc}"
+        status["error"] = f"{type(exc).__name__}: {str(exc)[:1500]}"
         print(status["error"], file=sys.stderr)
         return 1
     finally:
@@ -386,4 +385,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
